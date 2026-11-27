@@ -1,6 +1,6 @@
 # One binary per suite: harness.h keeps its registry in file-scope statics,
 # so two suites linked together would leave one of them unreachable.
-TEST_SUITES = test/netrc test/conf test/tcp
+TEST_SUITES = test/netrc test/conf test/http_params test/tcp
 
 # Some properties of the tree are invisible to a program compiled from it:
 # how long its files are, and whether they are compiled at all.  These suites
@@ -51,6 +51,15 @@ test_tcp_SOURCES += \
 	src/ssl_verify.c
 test_tcp_LDADD += $(SSL_LIBS)
 endif
+
+test_http_params_SOURCES = \
+	test/harness.h \
+	test/http_params.c \
+	src/http_params.c \
+	src/http_params.h
+test_http_params_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src
+test_http_params_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_http_params_LDADD = $(LIBOBJS) $(PTHREAD_LIBS)
 
 test_tap_run_SOURCES = test/tap-run.c
 
