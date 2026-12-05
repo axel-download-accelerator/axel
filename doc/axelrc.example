@@ -135,3 +135,6 @@
 # take precedence, and --no-netrc overrides this setting.
 #
 # netrc = 
+
+# Use Multipath TCP (MPTCP) when supported by the system (default: 1)
+# mptcp = 1

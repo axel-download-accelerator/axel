@@ -76,6 +76,7 @@ typedef struct {
 	int search_threads;
 	int search_amount;
 	int search_top;
+	int mptcp;
 	netrc_t *netrc;
 
 	unsigned io_timeout;

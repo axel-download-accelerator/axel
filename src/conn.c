@@ -250,8 +250,8 @@ conn_init(conn_t *conn)
 
 	if (PROTO_IS_FTP(conn->proto) && !conn->proxy) {
 		conn->ftp->local_if = conn->local_if;
-		conn->ftp->ftp_mode = FTP_PASSIVE;
 		conn->ftp->tcp.ai_family = conn->conf->ai_family;
+		conn->ftp->tcp.mptcp = conn->conf->mptcp;
 		if (!ftp_connect(conn->ftp, conn->proto, conn->host, conn->port,
 				 conn->user, conn->pass,
 				 conn->conf->io_timeout)) {
@@ -267,6 +267,7 @@ conn_init(conn_t *conn)
 	} else {
 		conn->http->local_if = conn->local_if;
 		conn->http->tcp.ai_family = conn->conf->ai_family;
+		conn->http->tcp.mptcp = conn->conf->mptcp;
 		if (!http_connect(conn->http, conn->proto, proxy, conn->host,
 				  conn->port, conn->user, conn->pass,
 				  conn->conf->io_timeout)) {
