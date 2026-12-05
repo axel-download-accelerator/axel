@@ -177,6 +177,7 @@ conf_loadfile(conf_t *conf, const char *file)
 			KEY(search_threads)
 			KEY(search_amount)
 			KEY(search_top)
+			KEY(mptcp)
 		else
 			goto long_num_keys;
 
@@ -320,6 +321,7 @@ conf_init(conf_t *conf)
 	conf->verbose = 1;
 	conf->insecure = 0;
 	conf->no_clobber = 0;
+	conf->mptcp = 1;
 
 	conf->search_timeout = 10;
 	conf->search_threads = 3;

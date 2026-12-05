@@ -122,6 +122,18 @@ tcp_connect(tcp_t *tcp, char *hostname, int port, int secure, char *local_if,
 			close(sock_fd);
 			sock_fd = -1;
 		}
+		#ifdef IPPROTO_MPTCP
+		if (tcp->mptcp) {
+			sock_fd = socket(gai_result->ai_family,
+					 gai_result->ai_socktype,
+					 IPPROTO_MPTCP);
+			if (sock_fd == -1 &&
+			    (errno == EPROTONOSUPPORT || errno == ENOPROTOOPT))
+				sock_fd = socket(gai_result->ai_family,
+						 gai_result->ai_socktype,
+						 gai_result->ai_protocol);
+		} else
+#endif
 		sock_fd = socket(gai_result->ai_family,
 				 gai_result->ai_socktype,
 				 gai_result->ai_protocol);
