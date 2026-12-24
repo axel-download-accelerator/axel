@@ -100,6 +100,7 @@ typedef struct {
 	tcp_t *tcp;
 	bool enabled;
 	bool supported;
+	bool fatal;
 	double last_transfer;
 	char *message;
 	char *local_if;
@@ -115,6 +116,8 @@ void conn_disconnect(conn_t *conn);
 int conn_init(conn_t *conn);
 int conn_setup(conn_t *conn);
 int conn_exec(conn_t *conn);
+bool conn_pending(conn_t *conn);
+ssize_t conn_read(conn_t *conn, void *buffer, int size, bool *complete);
 int conn_info(conn_t *conn);
 int conn_info_status_get(char *msg, size_t size, conn_t *conn);
 const char *scheme_from_proto(int proto);

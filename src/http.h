@@ -46,6 +46,26 @@
 #ifndef AXEL_HTTP_H
 #define AXEL_HTTP_H
 
+#define HTTP_CHUNK_LINE_MAX 8192
+
+enum http_chunk_phase {
+	HTTP_CHUNK_SIZE,
+	HTTP_CHUNK_DATA,
+	HTTP_CHUNK_DELIMITER,
+	HTTP_CHUNK_TRAILERS,
+	HTTP_CHUNK_DONE,
+};
+
+typedef struct {
+	enum http_chunk_phase phase;
+	uintmax_t remaining;
+	uintmax_t range_remaining;
+	size_t line_len;
+	size_t trailer_bytes;
+	bool saw_cr;
+	char line[HTTP_CHUNK_LINE_MAX];
+} http_chunk_t;
+
 typedef struct {
 	char host[MAX_STRING];
 	char auth[MAX_STRING];
@@ -57,6 +77,8 @@ typedef struct {
 	off_t firstbyte;
 	off_t lastbyte;
 	int status;
+	bool chunked;
+	http_chunk_t chunk;
 	tcp_t tcp;
 	char *local_if;
 } http_t;
@@ -70,6 +92,7 @@ __attribute__((format(printf, 2, 3)))
 #endif /* __GNUC__ */
 void http_addheader(http_t *conn, const char *format, ...);
 int http_exec(http_t *conn);
+ssize_t http_read_body(http_t *conn, void *buffer, int size, bool *complete);
 const char *http_header(const http_t *conn, const char *header);
 void http_filename(const http_t *conn, char *filename, size_t size);
 off_t http_size(http_t *conn);

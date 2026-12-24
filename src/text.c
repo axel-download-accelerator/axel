@@ -583,7 +583,7 @@ main(int argc, char *argv[])
 	printf(_("\nDownloaded %s in %s. (%.2f KB/s)\n"), hsize, htime,
 	       (double)axel->bytes_per_second / 1024);
 
-	ret = axel->ready ? 0 : 2;
+	ret = axel->ready == 1 ? 0 : 2;
 
  close_axel:
 	axel_close(axel);

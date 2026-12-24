@@ -16,8 +16,13 @@ SH_SUITES = \
 # tap-run drives the suites itself, so automake's own driver stays out of it
 check_PROGRAMS = $(TEST_SUITES) test/tap-run
 
-EXTRA_DIST += $(SH_SUITES) test/tap-prettify
+EXTRA_DIST += $(SH_SUITES) test/tap-prettify test/http-download.py
 CLEANFILES = test/tap.log
+
+# The HTTP integration suite requires Python 3 and loopback sockets.
+.PHONY: check-http
+check-http: axel
+	python3 $(srcdir)/test/http-download.py ./axel
 
 test_netrc_SOURCES = \
 	test/harness.h \
