@@ -405,90 +405,77 @@ axel_start(axel_t *axel)
  *
  * Must be called with the conn_t lock held; the caller releases it.
  *
- * Returns -1 when the whole pass has to be abandoned, rather than merely
- * this connection: the output file is what failed, not the network.
+ * Returns -1 when the download has failed and cannot resume.
  */
 static
 int
 read_connection(axel_t *axel, int i, fd_set *fds)
 {
-	off_t remaining, size;
-
-	if (!axel->conn[i].enabled)
+	conn_t *conn = &axel->conn[i];
+	if (!conn->enabled)
 		return 0;
 
-	if (!FD_ISSET(axel->conn[i].tcp->fd, fds)) {
-		time_t timeout = axel->conn[i].last_transfer +
-		    axel->conf->connection_timeout;
-		if (axel_gettime() > timeout) {
-			if (axel->conf->verbose)
-				axel_message(axel,
-					     _("Connection %i timed out"),
-					     i);
-			conn_disconnect(&axel->conn[i]);
+	bool whole_http = !conn->supported && conn->tcp == &conn->http->tcp;
+	if (!FD_ISSET(conn->tcp->fd, fds) && !conn_pending(conn)) {
+		double timeout = conn->last_transfer + axel->conf->connection_timeout;
+		if (axel_gettime() <= timeout)
+			return 0;
+		if (whole_http || axel->conf->verbose)
+			axel_message(axel, _("Connection %i timed out"), i);
+		conn_disconnect(conn);
+		if (whole_http) {
+			axel->ready = -1;
+			return -1;
 		}
-		return 0;
-	}
-
-	axel->conn[i].last_transfer = axel_gettime();
-	size =
-	    tcp_read(axel->conn[i].tcp, buffer,
-		     axel->conf->buffer_size);
-	if (size == -1) {
-		if (axel->conf->verbose) {
-			axel_message(axel, _("Error on connection %i! "
-					     "Connection closed"), i);
-		}
-		conn_disconnect(&axel->conn[i]);
 		return 0;
 	}
 
-	if (size == 0) {
-		if (axel->conf->verbose) {
-			/* Only abnormal behaviour if: */
-			if (axel->conn[i].currentbyte <
-			    axel->conn[i].lastbyte &&
-			    axel->size != LLONG_MAX) {
-				axel_message(axel,
-					     _("Connection %i unexpectedly closed"),
-					     i);
-			} else {
-				axel_message(axel,
-					     _("Connection %i finished"),
-					     i);
-			}
+	bool complete;
+	off_t remaining = conn->lastbyte - conn->currentbyte;
+	conn->last_transfer = axel_gettime();
+	ssize_t size = conn_read(conn, buffer, axel->conf->buffer_size, &complete);
+	if (size < 0 || (whole_http &&
+	    (size > remaining || (complete && axel->size != LLONG_MAX && size < remaining)))) {
+		if (whole_http)
+			axel_message(axel, _("Incomplete or invalid HTTP response."));
+		else if (axel->conf->verbose)
+			axel_message(axel, _("Error on connection %i! Connection closed"), i);
+		conn_disconnect(conn);
+		if (whole_http) {
+			axel->ready = -1;
+			return -1;
 		}
-		if (!axel->conn[0].supported) {
-			axel->ready = 1;
-		}
-		conn_disconnect(&axel->conn[i]);
-		reactivate_connection(axel, i);
 		return 0;
 	}
 
-	/* remaining == Bytes to go */
-	remaining = axel->conn[i].lastbyte - axel->conn[i].currentbyte;
-	if (remaining < size) {
-		if (axel->conf->verbose) {
-			axel_message(axel, _("Connection %i finished"),
-				     i);
+	if (size > 0) {
+		size = min(remaining, (off_t)size);
+		lseek(axel->outfd, conn->currentbyte, SEEK_SET);
+		if (write(axel->outfd, buffer, size) != size) {
+			axel_message(axel, _("Write error!"));
+			axel->ready = -1;
+			return -1;
 		}
-		conn_disconnect(&axel->conn[i]);
-		size = remaining;
-		/* Don't terminate, still stuff to write! */
+		conn->currentbyte += size;
+		axel->bytes_done += size;
 	}
-	/* This should always succeed.. */
-	lseek(axel->outfd, axel->conn[i].currentbyte, SEEK_SET);
-	if (write(axel->outfd, buffer, size) != size) {
-		axel_message(axel, _("Write error!"));
-		axel->ready = -1;
-		return -1;
-	}
-	axel->conn[i].currentbyte += size;
-	axel->bytes_done += size;
-	if (remaining == size)
-		reactivate_connection(axel, i);
 
+	/* A whole chunked response needs its terminator even when a prior probe
+	 * reported a length. For a range, the assigned byte count is sufficient. */
+	if (!complete && (conn->currentbyte < conn->lastbyte ||
+	    (whole_http && conn->http->chunked)))
+		return 0;
+
+	if (axel->conf->verbose) {
+		if (conn->currentbyte < conn->lastbyte && axel->size != LLONG_MAX)
+			axel_message(axel, _("Connection %i unexpectedly closed"), i);
+		else
+			axel_message(axel, _("Connection %i finished"), i);
+	}
+	if (!conn->supported)
+		axel->ready = 1;
+	conn_disconnect(conn);
+	reactivate_connection(axel, i);
 	return 0;
 }
 
@@ -521,6 +508,12 @@ restart_connections(axel_t *axel)
 		/* skip connection if setup thread hasn't released the lock yet */
 		if (pthread_mutex_trylock(&axel->conn[i].lock))
 			continue;
+
+		if (axel->conn[i].fatal) {
+			axel->ready = -1;
+			pthread_mutex_unlock(&axel->conn[i].lock);
+			return;
+		}
 
 		if (!axel->conn[i].enabled &&
 		    axel->conn[i].currentbyte < axel->conn[i].lastbyte) {
@@ -570,13 +563,13 @@ update_speed(axel_t *axel)
 	axel->bytes_per_second =
 	    (off_t)((double)(axel->bytes_done - axel->start_byte) /
 		  (axel_gettime() - axel->start_time));
-	if (axel->bytes_per_second != 0)
-		axel->finish_time =
-		    (int)(axel->start_time +
-			  (double)(axel->size - axel->start_byte) /
-			  axel->bytes_per_second);
-	else
+	if (axel->bytes_per_second != 0 && axel->size != LLONG_MAX) {
+		double finish = axel->start_time +
+			(double)(axel->size - axel->start_byte) / axel->bytes_per_second;
+		axel->finish_time = (int)min(finish, (double)INT_MAX);
+	} else {
 		axel->finish_time = INT_MAX;
+	}
 }
 
 /**
@@ -630,6 +623,7 @@ axel_do(axel_t *axel)
 {
 	fd_set fds[1];
 	int hifd, i;
+	bool pending = false;
 	struct timeval timeval[1];
 	struct timespec delay = {.tv_sec = 0, .tv_nsec = 100000000};
 
@@ -648,6 +642,7 @@ axel_do(axel_t *axel)
 			if (axel->conn[i].enabled) {
 				FD_SET(axel->conn[i].tcp->fd, fds);
 				hifd = max(hifd, axel->conn[i].tcp->fd);
+				pending |= conn_pending(&axel->conn[i]);
 			}
 			pthread_mutex_unlock(&axel->conn[i].lock);
 		}
@@ -664,7 +659,7 @@ axel_do(axel_t *axel)
 		}
 	} else {
 		timeval->tv_sec = 0;
-		timeval->tv_usec = 100000;
+		timeval->tv_usec = pending ? 0 : 100000;
 		if (select(hifd + 1, fds, NULL, NULL, timeval) == -1) {
 			/* A select() error probably means it was interrupted
 			 * by a signal, or that something else's very wrong... */
@@ -692,13 +687,15 @@ axel_do(axel_t *axel)
 	}
 
 	restart_connections(axel);
+	if (axel->ready)
+		return;
 	update_speed(axel);
 
 	if (enforce_throttling(axel) < 0)
 		return;
 
 	/* Ready? */
-	if (axel->bytes_done == axel->size)
+	if (axel->conn[0].supported && axel->bytes_done == axel->size)
 		axel->ready = 1;
 }
 
@@ -771,7 +768,9 @@ setup_thread(void *c)
 	pthread_mutex_lock(&conn->lock);
 	if (conn_setup(conn)) {
 		conn->last_transfer = axel_gettime();
-		if (conn_exec(conn)) {
+		int result = conn_exec(conn);
+		conn->fatal = result < 0;
+		if (result > 0) {
 			conn->last_transfer = axel_gettime();
 			conn->enabled = true;
 			goto out;

@@ -145,14 +145,19 @@ search_makelist(search_t *results, char *orig_url)
 		pthread_mutex_lock(&conn->lock);
 		int tmp = conn_setup(conn);
 		pthread_mutex_unlock(&conn->lock);
-		if (!tmp || !conn_exec(conn))
+		if (!tmp || conn_exec(conn) <= 0)
 			goto done;
 	}
 
 	{
 		int j = 0;
 
-		for (int i; (i = tcp_read(conn->tcp, s + j, size - j)) > 0;) {
+		for (bool complete = false; !complete;) {
+			ssize_t i = conn_read(conn, s + j, size - j, &complete);
+			if (i < 0) {
+				conn_disconnect(conn);
+				goto done;
+			}
 			j += i;
 			if (j + 10 >= size) {
 				size *= 2;

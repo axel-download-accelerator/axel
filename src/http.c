@@ -54,6 +54,7 @@
 
 #define HDR_CHUNK 512
 #define MAX_HEADERS (64 * 1024)
+#define MAX_INFORMATIONAL 8
 
 inline static int
 is_default_port(int proto, int port)
@@ -169,23 +170,22 @@ http_get(http_t *conn, char *lurl)
 	if (conn->proxy) {
 		const char *proto = scheme_from_proto(conn->proto);
 		if (is_default_port(conn->proto, conn->port)) {
-			http_addheader(conn, "GET %s%s%s%s%s HTTP/1.0", proto,
+			http_addheader(conn, "GET %s%s%s%s%s HTTP/1.1", proto,
 					prefix, conn->host, postfix, lurl);
 		} else {
-			http_addheader(conn, "GET %s%s%s%s:%i%s HTTP/1.0",
+			http_addheader(conn, "GET %s%s%s%s:%i%s HTTP/1.1",
 					proto, prefix, conn->host, postfix,
 					conn->port, lurl);
 		}
 	} else {
-		http_addheader(conn, "GET %s HTTP/1.0", lurl);
-		if (is_default_port(conn->proto, conn->port)) {
-			http_addheader(conn, "Host: %s%s%s", prefix,
-					conn->host, postfix);
-		} else {
-			http_addheader(conn, "Host: %s%s%s:%i", prefix,
-					conn->host, postfix, conn->port);
-		}
+		http_addheader(conn, "GET %s HTTP/1.1", lurl);
 	}
+	if (is_default_port(conn->proto, conn->port))
+		http_addheader(conn, "Host: %s%s%s", prefix, conn->host, postfix);
+	else
+		http_addheader(conn, "Host: %s%s%s:%i", prefix, conn->host,
+			       postfix, conn->port);
+	http_addheader(conn, "Connection: close");
 	if (*conn->auth)
 		http_addheader(conn, "Authorization: Basic %s", conn->auth);
 	if (*conn->proxy_auth)
@@ -219,145 +219,353 @@ http_addheader(http_t *conn, const char *format, ...)
 	}
 }
 
-int
-http_exec(http_t *conn)
+static bool
+http_valid_field(const char *line)
 {
-	char *s2;
+	size_t len = strspn(line, "!#$%&'*+-.^_`|~"
+			    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+	return len && line[len] == ':';
+}
 
-#ifndef NDEBUG
-	fprintf(stderr, "--- Sending request ---\n%s--- End of request ---\n",
-		conn->request->p);
-#endif
+/* Each header block is read without consuming any of the body. */
+static int
+http_read_headers(http_t *conn, size_t *wire_bytes)
+{
+	size_t len = 0;
+	bool saw_cr = false;
 
-	strlcat(conn->request->p, "\r\n", conn->request->len);
-
-	const size_t reqlen = strlen(conn->request->p);
-	size_t nwrite = 0;
-	while (nwrite < reqlen) {
-		ssize_t tmp;
-		tmp = tcp_write(&conn->tcp, conn->request->p + nwrite,
-				reqlen - nwrite);
-		if (tmp < 0) {
-			if (errno == EINTR || errno == EAGAIN)
-				continue;
-			fprintf(stderr,
-				_("Connection gone while writing.\n"));
-			return 0;
-		}
-		nwrite += tmp;
-	}
-
-	*conn->headers->p = 0;
-
-	/* Read the headers byte by byte to make sure we don't touch the
-	   actual data */
-	for (char *s = conn->headers->p;;) {
-		if (tcp_read(&conn->tcp, s, 1) <= 0) {
+	conn->headers->p[0] = '\0';
+	while (*wire_bytes < MAX_HEADERS) {
+		unsigned char c;
+		if (tcp_read(&conn->tcp, &c, 1) != 1) {
 			fprintf(stderr, _("Connection gone.\n"));
 			return 0;
 		}
-
-		if (*s == '\r') {
+		++*wire_bytes;
+		if (c == '\r' && !saw_cr) {
+			saw_cr = true;
 			continue;
-		} else if (*s == '\n') {
-			if (s > conn->headers->p && s[-1] == '\n') {
-				*s = 0;
-				break;
-			}
 		}
-		s++;
+		if ((saw_cr && c != '\n') ||
+		    (c < ' ' && c != '\t' && c != '\n') || c == 0x7f)
+			return -1;
+		saw_cr = false;
 
-		size_t pos = s - conn->headers->p;
-		if (pos + 10 >= conn->headers->len) {
-			size_t new_len;
-			if (conn->headers->len > MAX_HEADERS - HDR_CHUNK)
-				new_len = MAX_HEADERS;
-			else
-				new_len = conn->headers->len + HDR_CHUNK;
-
-			if (new_len == conn->headers->len) {
-				fprintf(stderr, _("Response headers are too large.\n"));
-				return 0;
-			}
-
-			int tmp = abuf_setup(conn->headers, new_len);
-			if (tmp < 0) {
-				fprintf(stderr, "Out of memory\n");
-				return 0;
-			}
-			s = conn->headers->p + pos;
-		}
-	}
-
-#ifndef NDEBUG
-	fprintf(stderr, "--- Reply headers ---\n%s--- End of headers ---\n",
-		conn->headers->p);
-#endif
-
-	sscanf(conn->headers->p, "%*s %3i", &conn->status);
-	s2 = strchr(conn->headers->p, '\n');
-	if (s2)
-		*s2 = 0;
-	const size_t reslen = s2 - conn->headers->p + 1;
-	if (conn->request->len < reqlen) {
-		int ret = abuf_setup(conn->request, reslen);
-		if (ret < 0)
+		if (c == '\n' && len && conn->headers->p[len - 1] == '\n')
+			return 1;
+		if (len + 1 >= MAX_HEADERS)
+			return -1;
+		if (len + 1 >= conn->headers->len &&
+		    abuf_setup(conn->headers, min(conn->headers->len + HDR_CHUNK,
+						  (size_t)MAX_HEADERS)) < 0)
 			return 0;
+		conn->headers->p[len++] = c;
+		conn->headers->p[len] = '\0';
 	}
-	memcpy(conn->request->p, conn->headers->p, reslen);
-	*s2 = '\n';
+	return -1;
+}
 
-	return 1;
+static int
+http_status(const char *headers)
+{
+	const char *end = strchr(headers, '\n');
+	if (!end || end - headers < 12 || strncmp(headers, "HTTP/1.", 7) ||
+	    headers[7] < '0' || headers[7] > '9' || headers[8] != ' ' ||
+	    headers[9] < '1' || headers[9] > '5' ||
+	    headers[10] < '0' || headers[10] > '9' ||
+	    headers[11] < '0' || headers[11] > '9' ||
+	    (headers + 12 < end && headers[12] != ' '))
+		return 0;
+
+	for (const char *line = end + 1; *line; line = strchr(line, '\n') + 1)
+		if (!http_valid_field(line))
+			return 0;
+
+	return (headers[9] - '0') * 100 + (headers[10] - '0') * 10 +
+	       (headers[11] - '0');
+}
+
+static const char *
+http_find_header(const char *line, const char *header)
+{
+	size_t len = strlen(header);
+	for (; *line; line = strchr(line, '\n') + 1)
+		if (strncasecmp(line, header, len) == 0)
+			return line + len;
+	return NULL;
 }
 
 const char *
 http_header(const http_t *conn, const char *header)
 {
-	const char *p = conn->headers->p;
-	size_t hlen = strlen(header);
-
-	do {
-		if (strncasecmp(p, header, hlen) == 0)
-			return p + hlen;
-		while (*p != '\n' && *p)
-			p++;
-		if (*p == '\n')
-			p++;
-	}
-	while (*p);
-
-	return NULL;
+	return http_find_header(conn->headers->p, header);
 }
 
+static bool
+http_decimal(const char **p, intmax_t *value)
+{
+	char *end;
+	if (**p < '0' || **p > '9')
+		return false;
+	errno = 0;
+	*value = strtoimax(*p, &end, 10);
+	*p = end;
+	return errno != ERANGE;
+}
+
+/* Return -2 if absent or superseded by Transfer-Encoding, -1 if invalid. */
 off_t
 http_size(http_t *conn)
 {
-	const char *i;
-	intmax_t j;
-
-	if ((i = http_header(conn, "Content-Length:")) == NULL)
+	const char *p = http_header(conn, "Content-Length:");
+	intmax_t size;
+	if (conn->chunked || !p)
 		return -2;
+	p += strspn(p, " \t");
+	if (!http_decimal(&p, &size) || size >= LLONG_MAX ||
+	    p[strspn(p, " \t")] != '\n' ||
+	    http_find_header(strchr(p, '\n') + 1, "Content-Length:"))
+		return -1;
+	return size;
+}
 
-	sscanf(i, "%jd", &j);
-	return j;
+static bool
+http_chunked_range_matches(http_t *conn)
+{
+	if (conn->status != 206)
+		return conn->firstbyte < 0 || conn->lastbyte == 0;
+
+	const char *p = http_header(conn, "Content-Range:");
+	intmax_t first, last, total;
+	if (!p || conn->firstbyte < 0)
+		return false;
+	p += strspn(p, " \t");
+	if (strncasecmp(p, "bytes ", 6))
+		return false;
+	p += 6;
+	if (!http_decimal(&p, &first) || *p++ != '-' ||
+	    !http_decimal(&p, &last) || *p++ != '/' ||
+	    first != conn->firstbyte || last < first ||
+	    (conn->lastbyte && last != conn->lastbyte - 1))
+		return false;
+	if (*p == '*')
+		p++;
+	else if (!http_decimal(&p, &total) || total <= last || total >= LLONG_MAX)
+		return false;
+	if (p[strspn(p, " \t")] != '\n' ||
+	    http_find_header(strchr(p, '\n') + 1, "Content-Range:"))
+		return false;
+	conn->chunk.range_remaining = (uintmax_t)(last - first) + 1;
+	return true;
+}
+
+/* Return 1 on a final response, 0 on an I/O failure, or -1 on invalid framing. */
+int
+http_exec(http_t *conn)
+{
+	conn->status = 0;
+	conn->chunked = false;
+	conn->chunk.phase = HTTP_CHUNK_SIZE;
+	conn->chunk.remaining = 0;
+	conn->chunk.range_remaining = 0;
+	conn->chunk.line_len = 0;
+	conn->chunk.trailer_bytes = 0;
+	conn->chunk.saw_cr = false;
+	if (abuf_setup(conn->headers, 1024) < 0 ||
+	    abuf_strcat(conn->request, "\r\n") < 0)
+		return 0;
+#ifndef NDEBUG
+	fprintf(stderr, "--- Sending request ---\n%s--- End of request ---\n",
+		conn->request->p);
+#endif
+	const size_t reqlen = strlen(conn->request->p);
+	for (size_t sent = 0; sent < reqlen;) {
+		ssize_t bytes = tcp_write(&conn->tcp, conn->request->p + sent,
+					  reqlen - sent);
+		if (bytes <= 0) {
+			if (bytes < 0 && errno == EINTR)
+				continue;
+			fprintf(stderr, _("Connection gone while writing.\n"));
+			return 0;
+		}
+		sent += bytes;
+	}
+
+	size_t wire_bytes = 0;
+	for (unsigned informational = 0;; informational++) {
+		int result = http_read_headers(conn, &wire_bytes);
+		if (!result)
+			return 0;
+		if (result < 0)
+			goto invalid;
+		conn->status = http_status(conn->headers->p);
+#ifndef NDEBUG
+		fprintf(stderr, "--- Reply headers ---\n%s--- End of headers ---\n",
+			conn->headers->p);
+#endif
+		if (conn->status >= 200)
+			break;
+		if (!conn->status || conn->status == 101 || informational >= MAX_INFORMATIONAL)
+			goto invalid;
+	}
+
+	/* Redirect and error bodies are discarded by the caller. */
+	if (conn->status / 100 != 2 || conn->status == 204)
+		return 1;
+
+	const char *encoding = http_header(conn, "Transfer-Encoding:");
+	if (encoding) {
+		encoding += strspn(encoding, " \t");
+		if (strncasecmp(encoding, "chunked", 7) ||
+		    encoding[7 + strspn(encoding + 7, " \t")] != '\n' ||
+		    http_find_header(strchr(encoding, '\n') + 1, "Transfer-Encoding:"))
+			goto invalid;
+		conn->chunked = true;
+		if (!http_chunked_range_matches(conn))
+			goto invalid;
+	} else if (http_size(conn) == -1) {
+		goto invalid;
+	}
+	return 1;
+
+ invalid:
+	conn->status = 0;
+	fprintf(stderr, _("Invalid or unsupported HTTP response framing.\n"));
+	return -1;
+}
+
+/* Feed one byte into a bounded, CRLF-terminated framing line. */
+static int
+http_chunk_line(http_chunk_t *chunk, unsigned char c)
+{
+	if (chunk->saw_cr) {
+		if (c != '\n')
+			return -1;
+		chunk->saw_cr = false;
+		chunk->line[chunk->line_len] = '\0';
+		return 1;
+	}
+	if (c == '\r') {
+		chunk->saw_cr = true;
+		return 0;
+	}
+	if ((c < ' ' && c != '\t') || c == 0x7f ||
+	    chunk->line_len >= sizeof(chunk->line) - 1)
+		return -1;
+	chunk->line[chunk->line_len++] = c;
+	return 0;
+}
+
+static bool
+http_chunk_size(http_chunk_t *chunk)
+{
+	char *end;
+	const char *line = chunk->line;
+	if (!isxdigit((unsigned char)line[0]) ||
+	    (line[0] == '0' && (line[1] == 'x' || line[1] == 'X')))
+		return false;
+	errno = 0;
+	chunk->remaining = strtoumax(line, &end, 16);
+	return errno != ERANGE && (!*end || end[strspn(end, " \t")] == ';');
+}
+
+static bool
+http_chunk_framing(http_chunk_t *chunk, unsigned char c)
+{
+	if (chunk->phase == HTTP_CHUNK_TRAILERS &&
+	    ++chunk->trailer_bytes > MAX_HEADERS)
+		return false;
+	if (chunk->phase == HTTP_CHUNK_DELIMITER && c != (chunk->saw_cr ? '\n' : '\r'))
+		return false;
+	int status = http_chunk_line(chunk, c);
+	if (status <= 0)
+		return status == 0;
+
+	switch (chunk->phase) {
+	case HTTP_CHUNK_SIZE:
+		if (!http_chunk_size(chunk))
+			return false;
+		chunk->phase = chunk->remaining ? HTTP_CHUNK_DATA : HTTP_CHUNK_TRAILERS;
+		break;
+	case HTTP_CHUNK_DELIMITER:
+		chunk->phase = HTTP_CHUNK_SIZE;
+		break;
+	case HTTP_CHUNK_TRAILERS:
+		if (!chunk->line_len)
+			chunk->phase = HTTP_CHUNK_DONE;
+		else if (!http_valid_field(chunk->line))
+			return false;
+		break;
+	default:
+		return false;
+	}
+	chunk->line_len = 0;
+	return true;
+}
+
+/* Decode in place, keeping partial framing across reads. A framing-only read
+ * can return zero without completing the response. */
+ssize_t
+http_read_body(http_t *conn, void *buffer, int size, bool *complete)
+{
+	*complete = conn->status == 204 || conn->chunk.phase == HTTP_CHUNK_DONE;
+	if (*complete)
+		return 0;
+
+	ssize_t bytes = tcp_read(&conn->tcp, buffer, size);
+	if (!conn->chunked) {
+		*complete = bytes == 0;
+		return bytes;
+	}
+	if (bytes <= 0)
+		return -1;
+
+	http_chunk_t *chunk = &conn->chunk;
+	char *out = buffer, *in = buffer, *end = in + bytes;
+	while (in < end && chunk->phase != HTTP_CHUNK_DONE) {
+		if (chunk->phase == HTTP_CHUNK_DATA) {
+			size_t len = min((uintmax_t)(end - in), chunk->remaining);
+			memmove(out, in, len);
+			in += len;
+			out += len;
+			chunk->remaining -= len;
+			if (!chunk->remaining)
+				chunk->phase = HTTP_CHUNK_DELIMITER;
+		} else if (!http_chunk_framing(chunk, (unsigned char)*in++)) {
+			return -1;
+		}
+	}
+	*complete = chunk->phase == HTTP_CHUNK_DONE;
+	ssize_t decoded = out - (char *)buffer;
+	if (conn->status == 206) {
+		if ((uintmax_t)decoded > chunk->range_remaining)
+			return -1;
+		chunk->range_remaining -= decoded;
+		if (chunk->remaining > chunk->range_remaining ||
+		    (*complete && chunk->range_remaining))
+			return -1;
+	}
+	return decoded;
 }
 
 off_t
 http_size_from_range(http_t *conn)
 {
 	const char *i;
-	if ((i = http_header(conn, "Content-Range:")) == NULL)
+	if ((conn->chunked && conn->status != 206) ||
+	    (i = http_header(conn, "Content-Range:")) == NULL)
 		return -2;
 
-	i = strchr(i, '/');
-	if (!i++)
+	const char *slash = strchr(i, '/');
+	if (!slash || slash > strchr(i, '\n'))
 		return -2;
-
-	off_t j = strtoll(i, NULL, 10);
-	if (!j && *i != '0')
+	i = slash + 1;
+	intmax_t size;
+	if (!http_decimal(&i, &size) || size >= LLONG_MAX ||
+	    i[strspn(i, " \t")] != '\n')
 		return -3;
 
-	return j;
+	return size;
 }
 
 /**

@@ -195,6 +195,17 @@ tcp_connect(tcp_t *tcp, char *hostname, int port, int secure, char *local_if,
 	return 1;
 }
 
+bool
+tcp_pending(tcp_t *tcp)
+{
+#ifdef HAVE_SSL
+	return tcp->ssl && SSL_pending(tcp->ssl) > 0;
+#else
+	(void)tcp;
+	return false;
+#endif
+}
+
 ssize_t
 tcp_read(tcp_t *tcp, void *buffer, int size)
 {

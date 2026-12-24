@@ -94,14 +94,14 @@ abuf_printf(abuf_t *abuf, const char *fmt, ...)
 int
 abuf_strcat(abuf_t *abuf, const char *src)
 {
-	size_t nread = strlcat(abuf->p, src, abuf->len);
-	if (nread > abuf->len) {
-		size_t done = abuf->len - 1;
-		int ret = abuf_setup(abuf, nread);
+	size_t used = strlen(abuf->p);
+	size_t len = strlen(src) + 1;
+	if (len > abuf->len - used) {
+		int ret = abuf_setup(abuf, used + len);
 		if (ret < 0)
 			return ret;
-		memcpy(abuf->p + done, src + done, nread - done);
 	}
+	memcpy(abuf->p + used, src, len);
 
 	return 0;
 }

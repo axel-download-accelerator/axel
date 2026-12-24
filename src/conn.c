@@ -314,7 +314,8 @@ conn_setup(conn_t *conn)
 			conn->supported ? conn->currentbyte : -1;
 		conn->http->lastbyte = conn->lastbyte;
 
-		abuf_setup(conn->http->request, 2048);
+		if (abuf_setup(conn->http->request, 2048) < 0)
+			return 0;
 		http_get(conn->http, s);
 		for (i = 0; i < conn->conf->add_header_count; i++) {
 			const char *header = conn->conf->add_header[i];
@@ -337,11 +338,28 @@ conn_exec(conn_t *conn)
 			return 0;
 		return ftp_wait(conn->ftp) / 100 == 1;
 	} else {
-		abuf_setup(conn->http->headers, 1024);
-		if (!http_exec(conn->http))
-			return 0;
+		int result = http_exec(conn->http);
+		if (result <= 0)
+			return result;
 		return conn->http->status / 100 == 2;
 	}
+}
+
+bool
+conn_pending(conn_t *conn)
+{
+	return tcp_pending(conn->tcp) ||
+	       (conn->tcp == &conn->http->tcp && conn->http->status == 204);
+}
+
+ssize_t
+conn_read(conn_t *conn, void *buffer, int size, bool *complete)
+{
+	if (conn->tcp == &conn->http->tcp)
+		return http_read_body(conn->http, buffer, size, complete);
+	ssize_t bytes = tcp_read(conn->tcp, buffer, size);
+	*complete = bytes == 0;
+	return bytes;
 }
 
 static
@@ -485,8 +503,12 @@ conn_info(conn_t *conn)
 		pthread_mutex_unlock(&conn->lock);
 		if (!setup_ret)
 			return 0;
-		conn_exec(conn);
+		int exec_ret = http_exec(conn->http);
 		conn_disconnect(conn);
+		if (exec_ret <= 0) {
+			urlseq_teardown(&urlseq);
+			return 0;
+		}
 
 		/* Code 3xx == redirect */
 		if (conn->http->status / 100 != 3)
@@ -549,6 +571,7 @@ conn_info(conn_t *conn)
 		/* Sanity check */
 		switch (conn->http->status) {
 		case 200: /* OK -> unsupported */
+		case 204: /* No Content */
 		case 416: /* Range Not Satisfiable -> broken? */
 			conn->supported = false;
 		case 206: /* Partial Content */
@@ -574,7 +597,7 @@ conn_info(conn_t *conn)
 int
 conn_info_status_get(char *msg, size_t size, conn_t *conn)
 {
-	if (is_proto_http(conn->proto)) {
+	if ((is_proto_http(conn->proto) || conn->proxy) && conn->http->status) {
 		char *p = conn->http->headers->p;
 		size_t len = strcspn(p, "\r\n");
 		if (len > 13) {
